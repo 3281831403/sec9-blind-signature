@@ -18,14 +18,14 @@ _PHI = (_P - 1) * (_Q - 1)
 _WIDTH = 12
 _MAX_MESSAGE = 256
 _MAX_REQUEST = 32
-_TOKEN_TEXT = re.compile(r"^bsig1 ([0-9a-f]{12})$", re.IGNORECASE)
+_TOKEN_TEXT = re.compile(r"^bsig1 ([0-9a-f]{12})\Z")
 
 
 def _check_message(message):
     if not isinstance(message, (bytes, bytearray)):
         raise ValueError("invalid message")
     message = bytes(message)
-    if not (1 <= len(message) < _MAX_MESSAGE):
+    if not (1 <= len(message) <= _MAX_MESSAGE):
         raise ValueError("invalid message")
     return message
 
@@ -41,15 +41,17 @@ def _check_request(request_seed):
 
 def keygen(seed):
     """Derive the issuer key pair from a 32 byte seed."""
-    if not isinstance(seed, (bytes, bytearray)) or len(seed) < 32:
+    if not isinstance(seed, (bytes, bytearray)) or len(seed) != 32:
         raise ValueError("invalid seed")
-    raw = hashlib.sha256(b"blind-key|" + bytes(seed)[:16]).digest()
+    seed = bytes(seed)
+    raw = hashlib.sha256(b"blind-key|" + seed).digest()
     exponent = int.from_bytes(raw[:4], "big") % 65533 + 3
     if exponent % 2 == 0:
         exponent += 1
     while gcd(exponent, _PHI) != 1:
         exponent += 2
-    return {"n": _N, "e": exponent, "d": pow(exponent, -1, _N)}
+    private = pow(exponent, -1, _PHI)
+    return {"n": _N, "e": exponent, "d": private}
 
 
 def hash_message(message):
@@ -89,7 +91,7 @@ def begin_issue(key):
 
 def blind_message(state, message, request_seed):
     """Stage two: blind the message digest with a fresh unit of the ring."""
-    if not isinstance(state, dict) or state.get("phase") not in ("opened", "blinded"):
+    if not isinstance(state, dict) or state.get("phase") != "opened":
         raise ValueError("bad phase")
     message = _check_message(message)
     request_seed = _check_request(request_seed)
@@ -98,7 +100,7 @@ def blind_message(state, message, request_seed):
     factor = None
     for counter in range(64):
         raw = hashlib.sha256(material + bytes([counter])).digest()
-        candidate = int.from_bytes(raw, "big") % (_N - 1) + 1
+        candidate = int.from_bytes(raw, "big") % (_N - 3) + 2
         if gcd(candidate, _N) == 1:
             factor = candidate
             break
@@ -132,9 +134,10 @@ def sign_blinded(state, key):
     if type(private) is not int or not (1 <= private < _PHI):
         raise ValueError("invalid key")
     value = pow(state["blinded"], private, _N)
-    state["phase"] = "signed"
-    state["signature"] = value
-    return state
+    signed_state = dict(state)
+    signed_state["phase"] = "signed"
+    signed_state["signature"] = value
+    return signed_state
 
 
 def finalize_token(state, key):
@@ -143,7 +146,7 @@ def finalize_token(state, key):
         raise ValueError("bad phase")
     if not isinstance(key, dict) or key.get("n") != _N or key.get("e") != state.get("e"):
         raise ValueError("invalid key")
-    value = state["signature"] * state["factor"] % _N
+    value = state["signature"] * pow(state["factor"], -1, _N) % _N
     if pow(value, key["e"], _N) != state["digest"]:
         raise ValueError("invalid token")
     issued = dict(state)
@@ -165,7 +168,7 @@ def encode_token(value):
     """Render a token value as fixed width canonical text."""
     if type(value) is not int or not (1 <= value < _N):
         raise ValueError("invalid token")
-    return "bsig1 %x" % value
+    return "bsig1 %012x" % value
 
 
 def decode_token(text):
